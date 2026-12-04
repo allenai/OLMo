@@ -56,11 +56,13 @@ from .torch_util import (
     SingleAccelerator,
     barrier,
     gc_cuda,
+    get_default_device,
     get_fs_local_rank,
     get_global_rank,
     get_local_rank,
     get_local_world_size,
     get_world_size,
+    synchronize_flag,
 )
 from .util import (
     _get_s3_client,
@@ -637,28 +639,19 @@ class FullCheckpointer(Checkpointer):
                     # We'll write the model and optimizer state dicts individually to reduce (CPU) memory consumption.
                     # First the model state.
                     model_state_dict = dist_model.state_dict()
-                    self._write_model_dict(
-                        model_state_dict, checkpoint_dir, upload_to, save_overwrite=self.cfg.save_overwrite
-                    )
+                    self._write_state_dict(model_state_dict, checkpoint_dir, "model.pt", upload_to=upload_to)
 
                     # Then the optimizer state.
                     optim_state_dict = FSDP.optim_state_dict(dist_model, optim)
-                    self._write_optim_dict(
-                        optim_state_dict, checkpoint_dir, upload_to, save_overwrite=self.cfg.save_overwrite
-                    )
+                    self._write_state_dict(optim_state_dict, checkpoint_dir, "optim.pt", upload_to=upload_to)
             elif isinstance(dist_model, (DDP, SingleAccelerator)):
-                # _write_model_dict and _write_optim_dict only write checkpoints for rank 0
                 # First, get the model state dict from DDP wrapped model
                 model_state_dict = dist_model.module.state_dict()
-                self._write_model_dict(
-                    model_state_dict, checkpoint_dir, upload_to, save_overwrite=self.cfg.save_overwrite
-                )
+                self._write_state_dict(model_state_dict, checkpoint_dir, "model.pt", upload_to=upload_to)
 
                 # Then get the optimizer state dict
                 optim_state_dict = optim.state_dict()
-                self._write_optim_dict(
-                    optim_state_dict, checkpoint_dir, upload_to, save_overwrite=self.cfg.save_overwrite
-                )
+                self._write_state_dict(optim_state_dict, checkpoint_dir, "optim.pt", upload_to=upload_to)
             else:
                 log.info(
                     "`FullCheckpointer.save_checkpoint` only supported for FSDP, DDP, and SingleAccelerator distributed strategies!"
@@ -791,35 +784,34 @@ class FullCheckpointer(Checkpointer):
         barrier()
         return trainer_state
 
-    def _write_model_dict(self, model_state_dict, checkpoint_dir, upload_to, save_overwrite):
+    def _write_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        checkpoint_dir: Path,
+        filename: str,
+        *,
+        upload_to: Optional[str],
+    ) -> None:
+        write_error: Optional[Exception] = None
         if get_global_rank() == 0:
-            log.info("Saving model state...")
-            save_state_dict(
-                checkpoint_dir,
-                "model.pt",
-                model_state_dict,
-                upload_to=upload_to,
-                save_overwrite=save_overwrite,
-                synchronize=False,
-            )
+            log.info("Saving %s state...", filename.removesuffix(".pt"))
+            try:
+                save_state_dict(
+                    checkpoint_dir,
+                    filename,
+                    state_dict,
+                    upload_to=upload_to,
+                    save_overwrite=self.cfg.save_overwrite,
+                    synchronize=False,
+                )
+            except Exception as exc:
+                write_error = exc
 
-        del model_state_dict
-        barrier()
-
-    def _write_optim_dict(self, optim_state_dict, checkpoint_dir, upload_to, save_overwrite):
-        if get_global_rank() == 0:
-            log.info("Saving optim state...")
-            save_state_dict(
-                checkpoint_dir,
-                "optim.pt",
-                optim_state_dict,
-                upload_to=upload_to,
-                save_overwrite=save_overwrite,
-                synchronize=False,
-            )
-
-        del optim_state_dict
-        barrier()
+        # Share the write outcome before any rank starts the next checkpoint step.
+        if synchronize_flag(write_error is not None, get_default_device()):
+            if write_error is not None:
+                raise write_error
+            raise OLMoCheckpointError(f"Rank 0 failed to save {checkpoint_dir / filename}")
 
     def _make_optim_state_dict_compatible(
         self, optim_state_dict: Dict[str, Any], og_keys_to_new: Dict[str, Set[str]]
