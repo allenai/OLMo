@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 from pathlib import Path
 from typing import Tuple
 
@@ -10,7 +11,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from olmo.checkpoint import FullCheckpointer
 from olmo.config import OptimizerConfig, OptimizerType, TrainConfig
+from olmo.exceptions import OLMoCheckpointError
 from olmo.optim import Optimizer, build_optimizer
+from olmo.util import wait_for
 
 
 def opt_at(opt, idx, key):
@@ -80,3 +83,57 @@ def test_local_sharded_checkpointer(tmp_path: Path):
         nprocs=world_size,
         join=True,
     )
+
+
+def _run_full_checkpoint_write_failure(rank: int, tmp_path: Path, filename: str):
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["LOCAL_WORLD_SIZE"] = "2"
+    os.environ["FS_LOCAL_RANK"] = str(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        config = TrainConfig(save_overwrite=False)
+        model = DDP(torch.nn.Linear(4, 4))
+        optim = build_optimizer(config, model)
+        checkpointer = FullCheckpointer(config)
+        checkpoint_dir = tmp_path / "checkpoint"
+        if rank == 0:
+
+            def create_conflicting_file(*args):
+                (tmp_path / "checkpoint-tmp" / filename).touch()
+
+            register_hook = (
+                model.module.register_state_dict_pre_hook
+                if filename == "model.pt"
+                else optim.register_state_dict_pre_hook
+            )
+            hook = register_hook(create_conflicting_file)
+
+        error_type = FileExistsError if rank == 0 else OLMoCheckpointError
+        with pytest.raises(error_type, match=filename):
+            checkpointer.save_checkpoint(checkpoint_dir, model, optim, {})
+
+        (tmp_path / f"rank{rank}-handled").touch()
+        wait_for(
+            lambda: (tmp_path / f"rank{1 - rank}-handled").exists(),
+            "Waiting for peer to observe the checkpoint failure",
+            timeout=15.0,
+        )
+        if rank == 0:
+            hook.remove()
+        checkpointer.save_checkpoint(checkpoint_dir, model, optim, {})
+        assert (checkpoint_dir / "model.pt").is_file()
+        assert (checkpoint_dir / "optim.pt").is_file()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires the Gloo backend")
+@pytest.mark.parametrize("filename", ["model.pt", "optim.pt"])
+def test_full_checkpoint_write_failure_reaches_all_ranks(tmp_path: Path, filename: str):
+    mp.spawn(_run_full_checkpoint_write_failure, args=(tmp_path, filename), nprocs=2)
